@@ -2,9 +2,13 @@
 """
 Snapmaker 2.0 – Manuelle Bettkalibrierung vom PC aus
 =====================================================
-Version: 1.1.0
+Version: 1.1.2
 
 Änderungen:
+  1.1.2  Aktuell angefahrener Rasterpunkt (Düse steht darüber) wird eigens violett
+         eingefärbt und markiert – bei Messung und bei Nachmessung im Editor
+  1.1.1  Gitter-Offset bezieht sich auf das angezeigte Originalgitter (nicht mehr
+         kumulativ); Einzelkorrekturen bleiben erhalten; aktueller Offset im Titel
   1.1.0  Editor: gesamtes Gitter um einen Offset anheben/absenken (alle Punkte),
          Anzeige der Änderung vor dem Schreiben
   1.0.9  Nachmessen auch mit CSV als Editor-Grundlage; Rastergröße im Drucker wird
@@ -74,7 +78,7 @@ except ImportError:  # pyserial fehlt -> klare Meldung statt Traceback
     print("pyserial fehlt. Installation:  pip install pyserial")
     sys.exit(1)
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.2"
 BAUDRATE = 115200                   # Marlin/Configuration.h: #define BAUDRATE 115200
 GRID_MIN, GRID_MAX = 2, 11          # GRID_MAX_NUM 11 in Configuration.h
 OUTPUT_DIR = Path(__file__).resolve().parent   # Backups/CSV neben dem Skript
@@ -259,6 +263,7 @@ class LevelingApp:
         self.mesh = {}                      # (i, j) -> gemessenes Z (logisch)
         self.order = []                     # Messreihenfolge (Schlangenlinie)
         self.current = None                 # aktuell angefahrener Punkt (i, j)
+        self.pos_point = None               # v1.1.2: Punkt, über dem die Düse gerade steht
         self.last_contact = None
         self.z_now = None
         self.ws_offset = (0.0, 0.0, 0.0)    # M206 = Workspace-Offset
@@ -278,6 +283,7 @@ class LevelingApp:
         self.edit_n = 0
         self.edit_src = ""
         self.edit_logical = False
+        self.edit_shift = 0.0               # v1.1.1: Gitter-Offset gegenüber Original
         # v1.0.7: Einzelpunkt-Nachmessung im Editor
         self.remeasure = None               # (i, j) während der Nachmessung
         self.remeasure_homed = False        # G28 in dieser Verbindung schon erfolgt
@@ -455,8 +461,10 @@ class LevelingApp:
         if self.printer and self.printer.connected:
             self.printer.close()
             self.printer = None
+            self.pos_point = None               # v1.1.2: Position nicht mehr bekannt
             self.conn_btn.config(text="Verbinden")
             self.log("Verbindung getrennt.")
+            self._draw_grid()
             return
         port = self.port_var.get()
         if not port:
@@ -541,6 +549,7 @@ class LevelingApp:
             self.mesh = {}
             self.order = [(i if j % 2 == 0 else n - 1 - i, j) for j in range(n) for i in range(n)]
             self.current = None
+            self.pos_point = None               # v1.1.2: nach G28 über keinem Punkt
             self.last_contact = None
             self.leveling_started = True
             self.log(f"Raster {n}×{n} ({src}): X {self.xs[0]:.1f}…{self.xs[-1]:.1f}, "
@@ -556,6 +565,8 @@ class LevelingApp:
         start_z = float(self.startz_var.get())
         last = self.last_contact
         p = self.printer
+        self.pos_point = None                   # v1.1.2: während der Fahrt keine Markierung
+        self._draw_grid()
 
         def task():
             _, _, z = p.position()
@@ -570,6 +581,7 @@ class LevelingApp:
 
         def done(pos):
             self.current = (i, j)
+            self.pos_point = (i, j)             # v1.1.2
             self.z_now = pos[2]
 
         self._run(task, done)
@@ -661,6 +673,7 @@ class LevelingApp:
         self.edit_n = n
         self.edit_src = name
         self.edit_logical = logical
+        self.edit_shift = 0.0                   # v1.1.1: neue Arbeitskopie ohne Offset
         self.view = "edit"
         self.log(f"Editor: {n}×{n} aus {name} – Punkt anklicken zum Korrigieren")
         self._update_labels()
@@ -725,10 +738,15 @@ class LevelingApp:
             self._edit_start()                  # aus angezeigtem Drucker-Mesh oder CSV
             if self.view != "edit":
                 return
+        # v1.1.1: Offset gilt gegenüber dem angezeigten Originalgitter, nicht kumulativ.
+        # Einzelkorrekturen bleiben erhalten: neu = aktuell + (neuer Offset - alter Offset)
         s = simpledialog.askstring(
             "Ganzes Gitter verschieben",
-            f"Offset für alle {self.edit_n * self.edit_n} Punkte in mm\n"
-            "(z. B. +0.05 = überall höher, -0.03 = überall tiefer):",
+            f"Offset für alle {self.edit_n * self.edit_n} Punkte in mm,\n"
+            "bezogen auf das angezeigte Originalgitter\n"
+            f"(aktuell {self.edit_shift:+.3f}; 0 = Offset zurücknehmen)\n\n"
+            "z. B. +0.05 = überall höher, -0.03 = überall tiefer:",
+            initialvalue=f"{self.edit_shift:+.3f}",
             parent=self.root)
         if not s:
             return
@@ -738,14 +756,16 @@ class LevelingApp:
         except ValueError:
             messagebox.showerror("Eingabe", f"Ungültiger Wert: {s}")
             return
-        if off == 0:
+        delta = off - self.edit_shift           # v1.1.1: nur die Differenz anwenden
+        if abs(delta) < 1e-9:
             return
         if abs(off) > 0.5 and not messagebox.askyesno(
-                "Großer Offset", f"{off:+.3f} mm auf alle Punkte – wirklich?"):
+                "Großer Offset", f"{off:+.3f} mm gegenüber dem Original – wirklich?"):
             return
         for ij in self.edit_mesh:
-            self.edit_mesh[ij] = round(self.edit_mesh[ij] + off, 3)
-        self.log(f"Editor: ganzes Gitter um {off:+.3f} mm verschoben "
+            self.edit_mesh[ij] = round(self.edit_mesh[ij] + delta, 3)
+        self.edit_shift = off
+        self.log(f"Editor: Gitter-Offset {off:+.3f} mm gegenüber Original "
                  "– prüfen, dann „Bearbeitetes Gitter schreiben“")
         self._update_labels()
         self._draw_grid()
@@ -765,6 +785,8 @@ class LevelingApp:
                 "Referenzfahrt", "Für das Anfahren ist zuerst eine Referenzfahrt (G28) nötig. Fortfahren?"):
             return
         p = self.printer
+        self.pos_point = None                   # v1.1.2: während der Fahrt keine Markierung
+        self._draw_grid()
 
         def task():
             ws = p.workspace_offset()
@@ -788,6 +810,7 @@ class LevelingApp:
             self.ws_offset = ws
             self.remeasure_homed = True
             self.remeasure = (i, j)
+            self.pos_point = (i, j)             # v1.1.2
             self.z_now = pos[2]
             self.point_lbl.config(
                 text=f"NACHMESSEN I{i} J{j}  (X {pos[0]:.1f}, Y {pos[1]:.1f}) – "
@@ -810,6 +833,10 @@ class LevelingApp:
                 f"Gemessen {val:.3f}, Original {self.edit_orig[ij]:.3f} "
                 f"({val - self.edit_orig[ij]:+.3f} mm) – übernehmen?"):
             return
+        # v1.1.1: Messwert ist die reale Höhe; aktiver Gitter-Offset wird mit angewendet
+        if abs(self.edit_shift) > 1e-9:
+            self.log(f"Gitter-Offset {self.edit_shift:+.3f} auf Messwert angewendet")
+        val += self.edit_shift
         self.edit_mesh[ij] = round(val, 3)
         self.log(f"Nachgemessen I{ij[0]} J{ij[1]}: {old:.3f} -> {val:.3f}")
         self.remeasure = None
@@ -937,6 +964,7 @@ class LevelingApp:
         self.leveling_started = False
         self.mesh = {}
         self.current = None
+        self.pos_point = None                   # v1.1.2
         self.log("Laufende Messung verworfen.")
 
     def _view_csv(self):
@@ -1046,7 +1074,8 @@ class LevelingApp:
         if self._measuring():
             return self.mesh, self.n, "Messung (diese Sitzung)"
         if self.view == "edit" and self.edit_mesh:      # v1.0.5
-            return self.edit_mesh, self.edit_n, f"EDITOR ({self.edit_src}) – Punkt anklicken"
+            shift = f", Offset {self.edit_shift:+.3f}" if abs(self.edit_shift) > 1e-9 else ""   # v1.1.1
+            return self.edit_mesh, self.edit_n, f"EDITOR ({self.edit_src}{shift}) – Punkt anklicken"
         if self.view == "csv" and self.csv_mesh:        # v1.0.4
             return self.csv_mesh, self.csv_n, f"CSV: {self.csv_name}"
         if not self.printer_mesh:
@@ -1106,15 +1135,21 @@ class LevelingApp:
                           and abs(z - self.edit_orig[(i, j)]) > 1e-9)
                 if edited:
                     outline, width = "#ffd400", 4
+                # v1.1.2: Punkt unter der Düse eigens einfärben (violett, nicht in der Farbskala)
+                here = self.pos_point == (i, j)
+                if here:
+                    fill, outline, width = "#a000ff", "#ffffff", 5
                 c.create_rectangle(x0 + 2, y0 + 2, x0 + cell - 2, y0 + cell - 2,
                                    fill=fill, outline=outline, width=width)
                 fmt = "{:.3f}" if self.view == "edit" else "{:.2f}"   # v1.0.5: Editor 3 Stellen
                 label = fmt.format(z) if z is not None else f"{i},{j}"
                 if edited:                         # v1.0.5: Änderung mit anzeigen
                     label += f"\n({z - self.edit_orig[(i, j)]:+.2f})"
+                if here:                           # v1.1.2
+                    label = "▼ Düse\n" + label
                 c.create_text(x0 + cell / 2, y0 + cell / 2, text=label,
-                              fill="#000" if z is not None else "#bbb",
-                              font=("Consolas", max(7, int(cell / 6))))
+                              fill="#fff" if here else ("#000" if z is not None else "#bbb"),
+                              font=("Consolas", max(7, int(cell / 6)), "bold" if here else "normal"))
         c.create_text(ox, oy + n * cell + 12, anchor="w", fill="#888",
                       text="vorn = unten (J=0)   links = X klein (I=0)", font=("Segoe UI", 8))
 
