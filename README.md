@@ -3,7 +3,7 @@
 
 PC-Oberfläche für die **manuelle Bettkalibrierung des Snapmaker 2.0** (getestet am A250 mit Ein-Düsen-3D-Druckmodul) über USB – mit Tastatur und Maus statt Touchscreen.
 
-Aktuelle Version: **1.1.2**
+Aktuelle Version: **1.1.3**
 
 ## Funktionen
 
@@ -36,6 +36,7 @@ Port wählen → **Verbinden** → **Start: G28 + Raster** (neue Messung) oder *
 | Bild hoch/runter | Z um 1 mm |
 | Enter | Punkt übernehmen, nächsten anfahren |
 | Klick ins Raster | Punkt anfahren bzw. im Editor korrigieren |
+| Rechtsklick ins Raster | Zielwert für den Punkt im Statusbereich eingeben (absolut oder relativ), Enter = setzen, Esc = schließen |
 
 **Höherer Mesh-Wert = Düse druckt dort höher.**
 

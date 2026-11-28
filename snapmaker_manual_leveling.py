@@ -2,9 +2,11 @@
 """
 Snapmaker 2.0 – Manuelle Bettkalibrierung vom PC aus
 =====================================================
-Version: 1.1.2
+Version: 1.1.3
 
 Änderungen:
+  1.1.3  Rechtsklick auf ein Rasterquadrat: Eingabefeld im Statusbereich für einen
+         neuen Zielwert (absolut oder relativ), Übernahme mit Enter / „Setzen“
   1.1.2  Aktuell angefahrener Rasterpunkt (Düse steht darüber) wird eigens violett
          eingefärbt und markiert – bei Messung und bei Nachmessung im Editor
   1.1.1  Gitter-Offset bezieht sich auf das angezeigte Originalgitter (nicht mehr
@@ -58,6 +60,7 @@ Tastatur:
   Bild hoch / runter    Z um 1,0 mm
   Enter                 Punkt übernehmen, nächsten Punkt anfahren
   Klick ins Raster      Punkt anfahren (zum Nachmessen)
+  Rechtsklick ins Raster  Zielwert für den Punkt im Statusbereich eingeben (v1.1.3)
 """
 
 import csv
@@ -78,7 +81,7 @@ except ImportError:  # pyserial fehlt -> klare Meldung statt Traceback
     print("pyserial fehlt. Installation:  pip install pyserial")
     sys.exit(1)
 
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 BAUDRATE = 115200                   # Marlin/Configuration.h: #define BAUDRATE 115200
 GRID_MIN, GRID_MAX = 2, 11          # GRID_MAX_NUM 11 in Configuration.h
 OUTPUT_DIR = Path(__file__).resolve().parent   # Backups/CSV neben dem Skript
@@ -287,6 +290,8 @@ class LevelingApp:
         # v1.0.7: Einzelpunkt-Nachmessung im Editor
         self.remeasure = None               # (i, j) während der Nachmessung
         self.remeasure_homed = False        # G28 in dieser Verbindung schon erfolgt
+        # v1.1.3: per Rechtsklick gewählter Punkt für die Zielwert-Eingabe
+        self.target_cell = None
 
         self._build_ui()
         self._refresh_ports()
@@ -330,6 +335,10 @@ class LevelingApp:
         self.canvas = tk.Canvas(mid, width=460, height=460, bg="#1e1e1e", highlightthickness=0)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.bind("<Button-1>", self._on_canvas_click)
+        # v1.1.3: Rechtsklick -> Zielwert-Eingabe (Button-2 für macOS-Trackpads)
+        self.canvas.bind("<Button-3>", self._on_canvas_right_click)
+        if sys.platform == "darwin":
+            self.canvas.bind("<Button-2>", self._on_canvas_right_click)
         self.canvas.bind("<Configure>", lambda e: self._draw_grid())
 
         side = ttk.Frame(mid, padding=(10, 0))
@@ -356,6 +365,29 @@ class LevelingApp:
 
         self.accept_btn = ttk.Button(side, text="✔ Übernehmen + weiter  [Enter]", command=self._accept)
         self.accept_btn.pack(anchor="w", fill="x", pady=(6, 14))
+
+        # v1.1.3: Zielwert-Eingabe für den per Rechtsklick gewählten Punkt
+        self.target_frame = ttk.LabelFrame(side, text="Zielwert (Rechtsklick auf Quadrat)", padding=6)
+        self.target_frame.pack(anchor="w", fill="x", pady=(0, 10))
+        self.target_lbl = ttk.Label(self.target_frame, text="kein Punkt gewählt", justify="left")
+        self.target_lbl.pack(anchor="w")
+        row = ttk.Frame(self.target_frame)
+        row.pack(anchor="w", fill="x", pady=(4, 0))
+        self.target_var = tk.StringVar()
+        self.target_entry = ttk.Entry(row, textvariable=self.target_var, width=12, state="disabled")
+        self.target_entry.pack(side="left")
+        self.target_btn = ttk.Button(row, text="Setzen", command=self._target_apply, state="disabled")
+        self.target_btn.pack(side="left", padx=4)
+        ttk.Button(row, text="✕", width=3, command=self._target_clear).pack(side="left")
+        ttk.Label(self.target_frame, text="absolut (18.65) oder relativ (+0.05 / -0.03)",
+                  foreground="#666").pack(anchor="w", pady=(2, 0))
+        # Enter/Pfeiltasten im Feld nicht an das Hauptfenster weitergeben
+        # (dort würden sie Punkte übernehmen bzw. die Düse bewegen)
+        self.target_entry.bind("<Return>", lambda e: (self._target_apply(), "break")[1])
+        self.target_entry.bind("<KP_Enter>", lambda e: (self._target_apply(), "break")[1])
+        self.target_entry.bind("<Escape>", lambda e: (self._target_clear(), "break")[1])
+        for key in ("<Up>", "<Down>", "<Prior>", "<Next>"):
+            self.target_entry.bind(key, lambda e: "break")
 
         ttk.Separator(side).pack(fill="x", pady=4)
         self.stats_lbl = ttk.Label(side, text="", justify="left")
@@ -651,6 +683,79 @@ class LevelingApp:
         if cell:
             self._goto(cell)
 
+    # ------------------------------------------------- Zielwert-Eingabe (v1.1.3)
+    def _on_canvas_right_click(self, ev):
+        """Rechtsklick auf ein Quadrat: Punkt für die Zielwert-Eingabe wählen."""
+        if self.busy:
+            self.log("Rechtsklick ignoriert – Drucker arbeitet noch")
+            return
+        if self._measuring():
+            self.log("Zielwert-Eingabe erst nach der Messung (Editor)")
+            return
+        if self.remeasure is not None:
+            messagebox.showinfo("Zielwert", "Erst die laufende Nachmessung mit Enter abschließen.")
+            return
+        if self.view in ("printer", "csv"):
+            n = self.printer_n if self.view == "printer" else self.csv_n
+        elif self.view == "edit":
+            n = self.edit_n
+        else:
+            return
+        cell = self._cell_at(ev.x, ev.y, n, require_measuring=False)
+        if not cell:
+            return
+        if self.view != "edit":
+            self._edit_start()                  # Arbeitskopie aus Drucker-Mesh oder CSV
+            if self.view != "edit":
+                return
+        self.target_cell = cell
+        i, j = cell
+        cur, orig = self.edit_mesh[cell], self.edit_orig[cell]
+        self.target_lbl.config(text=f"Punkt I{i} J{j}\naktuell {cur:.3f}   (Original {orig:.3f})")
+        self.target_entry.config(state="normal")
+        self.target_btn.config(state="normal")
+        self.target_var.set(f"{cur:.3f}")
+        self.target_entry.focus_set()
+        self.target_entry.select_range(0, "end")
+        self._draw_grid()
+
+    def _target_apply(self):
+        """Eingegebenen Zielwert auf den gewählten Punkt anwenden (wie Editor-Eingabe)."""
+        ij = self.target_cell
+        if ij is None or self.view != "edit" or ij not in self.edit_mesh:
+            self.log("Zielwert: kein Punkt im Editor gewählt – Rechtsklick auf ein Quadrat")
+            return
+        s = self.target_var.get().strip().replace(",", ".")
+        if not s:
+            return
+        old, orig = self.edit_mesh[ij], self.edit_orig[ij]
+        try:
+            new = old + float(s) if s[0] in "+-" else float(s)
+        except ValueError:
+            messagebox.showerror("Eingabe", f"Ungültiger Wert: {s}")
+            return
+        if abs(new - orig) > 0.5 and not messagebox.askyesno(
+                "Große Änderung",
+                f"{new - orig:+.3f} mm gegenüber dem Original – wirklich setzen?"):
+            return
+        self.edit_mesh[ij] = round(new, 3)
+        self.log(f"Zielwert I{ij[0]} J{ij[1]}: {old:.3f} -> {new:.3f}")
+        self.target_lbl.config(text=f"Punkt I{ij[0]} J{ij[1]}\naktuell {new:.3f}   (Original {orig:.3f})")
+        self.target_var.set(f"{new:.3f}")
+        self.target_entry.select_range(0, "end")
+        self._update_labels()
+        self._draw_grid()
+
+    def _target_clear(self):
+        """Zielwert-Eingabe schließen, Fokus zurück ans Hauptfenster (Pfeiltasten = Z)."""
+        self.target_cell = None
+        self.target_var.set("")
+        self.target_lbl.config(text="kein Punkt gewählt")
+        self.target_entry.config(state="disabled")
+        self.target_btn.config(state="disabled")
+        self.root.focus_set()
+        self._draw_grid()
+
     # ------------------------------------------------------ Gitter-Editor (v1.0.5)
     def _edit_start(self):
         """Angezeigtes Gitter (Drucker-Mesh oder CSV) als Arbeitskopie übernehmen."""
@@ -674,6 +779,7 @@ class LevelingApp:
         self.edit_src = name
         self.edit_logical = logical
         self.edit_shift = 0.0                   # v1.1.1: neue Arbeitskopie ohne Offset
+        self.target_cell = None                 # v1.1.3: Auswahl gilt nur für diese Kopie
         self.view = "edit"
         self.log(f"Editor: {n}×{n} aus {name} – Punkt anklicken zum Korrigieren")
         self._update_labels()
@@ -1141,6 +1247,10 @@ class LevelingApp:
                     fill, outline, width = "#a000ff", "#ffffff", 5
                 c.create_rectangle(x0 + 2, y0 + 2, x0 + cell - 2, y0 + cell - 2,
                                    fill=fill, outline=outline, width=width)
+                # v1.1.3: per Rechtsklick gewählten Punkt türkis gestrichelt umranden
+                if self.view == "edit" and self.target_cell == (i, j):
+                    c.create_rectangle(x0 + 6, y0 + 6, x0 + cell - 6, y0 + cell - 6,
+                                       outline="#00e5ff", width=3, dash=(6, 3))
                 fmt = "{:.3f}" if self.view == "edit" else "{:.2f}"   # v1.0.5: Editor 3 Stellen
                 label = fmt.format(z) if z is not None else f"{i},{j}"
                 if edited:                         # v1.0.5: Änderung mit anzeigen
