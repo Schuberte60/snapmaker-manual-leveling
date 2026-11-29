@@ -3,7 +3,7 @@
 
 PC-Oberfläche für die **manuelle Bettkalibrierung des Snapmaker 2.0** (getestet am A250 mit Ein-Düsen-3D-Druckmodul) über USB – mit Tastatur und Maus statt Touchscreen.
 
-Aktuelle Version: **1.2.5**
+Aktuelle Version: **1.2.6**
 
 ## Funktionen
 

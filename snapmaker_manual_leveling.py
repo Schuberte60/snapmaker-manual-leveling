@@ -2,9 +2,12 @@
 """
 Snapmaker 2.0 – Manuelle Bettkalibrierung vom PC aus
 =====================================================
-Version: 1.2.5
+Version: 1.2.6
 
 Änderungen:
+  1.2.6  Antworten werden nicht mehr versetzt zugeordnet: liegen gebliebene Zeilen
+         (z. B. nach Zeitüberschreitung oder Meldungen vom Touchscreen) werden vor
+         jedem Befehl abgeholt und als „(alt)“ im Log gezeigt
   1.2.5  Z-Fahren (Pfeiltasten/Tasten) jederzeit bei bestehender Verbindung, nicht nur
          während einer Messung; neue X/Y-Fahrtasten mit eigener Schrittweite;
          Anzeige der Position X/Y/Z
@@ -98,7 +101,7 @@ except ImportError:  # pyserial fehlt -> klare Meldung statt Traceback
     print("pyserial fehlt. Installation:  pip install pyserial")
     sys.exit(1)
 
-APP_VERSION = "1.2.5"
+APP_VERSION = "1.2.6"
 BAUDRATE = 115200                   # Marlin/Configuration.h: #define BAUDRATE 115200
 GRID_MIN, GRID_MAX = 2, 11          # GRID_MAX_NUM 11 in Configuration.h
 OUTPUT_DIR = Path(__file__).resolve().parent   # Backups/CSV neben dem Skript
@@ -189,6 +192,26 @@ class Printer:
             pass
         self.ser = None
 
+    def _drain(self, log, quiet_time=0.05, max_time=2.0):
+        """v1.2.6: Eingangspuffer leeren, bis die Leitung quiet_time lang still ist."""
+        try:
+            end = time.time() + max_time
+            buf = b""
+            while time.time() < end:
+                n = self.ser.in_waiting
+                if n:
+                    buf += self.ser.read(n)
+                    continue
+                time.sleep(quiet_time)
+                if not self.ser.in_waiting:
+                    break
+            for raw in buf.splitlines():
+                text = raw.decode("utf-8", errors="replace").strip()
+                if text:
+                    log(f"  (alt) {text}")
+        except (serial.SerialException, OSError):
+            pass                                # Fehler zeigt sich beim Schreiben
+
     @property
     def connected(self):
         return self.ser is not None and self.ser.is_open
@@ -202,6 +225,10 @@ class Printer:
             raise PrinterError("Nicht verbunden")
         log = (lambda t: None) if quiet else self.log
         with self.lock:
+            # v1.2.6: Liegengebliebenes abholen, bevor der neue Befehl rausgeht – sonst
+            # würde die alte Antwort (samt „ok“) dem neuen Befehl zugeordnet und jede
+            # weitere Anzeige wäre um einen Befehl versetzt (z. B. falsches Z aus M114)
+            self._drain(log)
             log(f"> {line}")
             try:
                 self.ser.write((line.strip() + "\n").encode("ascii"))
