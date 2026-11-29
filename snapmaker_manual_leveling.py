@@ -2,9 +2,15 @@
 """
 Snapmaker 2.0 – Manuelle Bettkalibrierung vom PC aus
 =====================================================
-Version: 1.2.3
+Version: 1.2.5
 
 Änderungen:
+  1.2.5  Z-Fahren (Pfeiltasten/Tasten) jederzeit bei bestehender Verbindung, nicht nur
+         während einer Messung; neue X/Y-Fahrtasten mit eigener Schrittweite;
+         Anzeige der Position X/Y/Z
+  1.2.4  Konsole oben unter den Tastenzeilen (nicht mehr unter einer automatisch
+         eingeblendeten Taskleiste); Fenster unter Windows nicht maximiert, sondern
+         Arbeitsbereich mit freiem Rand unten
   1.2.3  Fensterlayout: Fenster füllt den Arbeitsbereich (unter Windows maximiert,
          nicht unter der Taskleiste), Aktions-Tasten in zweiter Zeile, rechte
          Spalte scrollbar (Mausrad), Log und Konsole bleiben immer sichtbar
@@ -92,7 +98,7 @@ except ImportError:  # pyserial fehlt -> klare Meldung statt Traceback
     print("pyserial fehlt. Installation:  pip install pyserial")
     sys.exit(1)
 
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.5"
 BAUDRATE = 115200                   # Marlin/Configuration.h: #define BAUDRATE 115200
 GRID_MIN, GRID_MAX = 2, 11          # GRID_MAX_NUM 11 in Configuration.h
 OUTPUT_DIR = Path(__file__).resolve().parent   # Backups/CSV neben dem Skript
@@ -286,6 +292,7 @@ class LevelingApp:
         self.pos_point = None               # v1.1.2: Punkt, über dem die Düse gerade steht
         self.last_contact = None
         self.z_now = None
+        self.xy_now = None                  # v1.2.5: (X, Y) der letzten Positionsabfrage
         self.ws_offset = (0.0, 0.0, 0.0)    # M206 = Workspace-Offset
         self.leveling_started = False
         # v1.0.2: zuletzt aus dem Drucker gelesenes Mesh (Anzeige außerhalb einer Messung)
@@ -430,8 +437,25 @@ class LevelingApp:
         ttk.Button(jog, text="Düse +5 mm", width=12, command=lambda: self._jog_abs(5.0)).grid(row=0, column=1, padx=2)
         ttk.Button(jog, text="Position lesen", width=12, command=self._read_pos).grid(row=1, column=1, padx=2)
 
+        # v1.2.5: X/Y-Fahrtasten (Düse fährt in der aktuellen Höhe!)
+        self.xy_lbl = ttk.Label(side, text="X = –   Y = –", font=("Consolas", 11))
+        self.xy_lbl.pack(anchor="w")
+        xyf = ttk.LabelFrame(side, text="X/Y fahren (auf aktueller Höhe)", padding=4)
+        xyf.pack(anchor="w", fill="x", pady=(4, 8))
+        self.xystep_var = tk.DoubleVar(value=1.0)
+        stp = ttk.Frame(xyf)
+        stp.grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(stp, text="Schritt mm:").pack(side="left")
+        for s in (0.1, 1.0, 10.0):
+            ttk.Radiobutton(stp, text=f"{s:g}", value=s, variable=self.xystep_var).pack(side="left")
+        ttk.Button(xyf, text="▲ Y+ hinten", width=11, command=lambda: self._jog_xy(0, +1)).grid(row=1, column=1, pady=2)
+        ttk.Button(xyf, text="◀ X−", width=8, command=lambda: self._jog_xy(-1, 0)).grid(row=2, column=0, padx=2)
+        ttk.Button(xyf, text="X+ ▶", width=8, command=lambda: self._jog_xy(+1, 0)).grid(row=2, column=2, padx=2)
+        ttk.Button(xyf, text="▼ Y− vorne", width=11, command=lambda: self._jog_xy(0, -1)).grid(row=3, column=1, pady=2)
+
         self.accept_btn = ttk.Button(side, text="✔ Übernehmen + weiter  [Enter]", command=self._accept)
-        self.accept_btn.pack(anchor="w", fill="x", pady=(6, 14))
+        # v1.2.5: vor den X/Y-Tasten einordnen, damit „Übernehmen“ ohne Scrollen sichtbar bleibt
+        self.accept_btn.pack(anchor="w", fill="x", pady=(6, 10), before=self.xy_lbl)
 
         # v1.2.1: Anzeige Sensortest (tk.Label wegen Hintergrundfarbe)
         self.sensor_lbl = tk.Label(side, text="", font=("Segoe UI", 12, "bold"), anchor="w", justify="left")
@@ -490,7 +514,7 @@ class LevelingApp:
         logf = ttk.Frame(self.root, padding=6)
         # v1.2.3: vor dem Mittelteil packen -> behält seinen Platz, wenn das Fenster klein ist
         logf.pack(side="bottom", fill="x", before=self._mid)
-        self.log_txt = tk.Text(logf, height=7, font=("Consolas", 9), state="disabled")
+        self.log_txt = tk.Text(logf, height=5, font=("Consolas", 9), state="disabled")   # v1.2.5: 5 statt 7 Zeilen
         self.log_txt.pack(side="left", fill="both", expand=True)
         sb = ttk.Scrollbar(logf, command=self.log_txt.yview)
         sb.pack(side="right", fill="y")
@@ -498,7 +522,9 @@ class LevelingApp:
 
         # v1.2.2: G-Code-Konsole
         conf = ttk.Frame(self.root, padding=(6, 0, 6, 6))
-        conf.pack(side="bottom", fill="x", before=logf)   # v1.2.3: Konsole ganz unten, immer sichtbar
+        # v1.2.4: Konsole direkt unter den Tastenzeilen – eine (automatisch eingeblendete)
+        # Taskleiste unten kann sie so nicht verdecken
+        conf.pack(side="top", fill="x", before=self._mid)
         ttk.Label(conf, text="Konsole:").pack(side="left")
         self.console_var = tk.StringVar()
         self.console_entry = ttk.Entry(conf, textvariable=self.console_var, font=("Consolas", 10))
@@ -724,8 +750,10 @@ class LevelingApp:
         self._jog_abs(sign * float(self.step_var.get()))
 
     def _jog_abs(self, dz):
-        if (not self.leveling_started and self.remeasure is None and self.autocal is None
-                and not self.sensor_test):      # v1.0.7 / v1.2.0 / v1.2.1
+        # v1.2.5: Z-Fahren jederzeit bei bestehender Verbindung (vorher nur während
+        # Messung, Nachmessung, AutoCal oder Sensortest – sonst reagierten die Tasten nicht)
+        if not (self.printer and self.printer.connected):
+            self.log("Z fahren: nicht verbunden")
             return
         p = self.printer
 
@@ -735,10 +763,33 @@ class LevelingApp:
             p.cmd("G90")
             return p.position()
 
-        self._run(task, lambda pos: setattr(self, "z_now", pos[2]))
+        self._run(task, self._set_pos)
+
+    def _jog_xy(self, sx, sy):
+        """v1.2.5: X/Y relativ fahren, Schrittweite aus der X/Y-Auswahl."""
+        if not (self.printer and self.printer.connected):
+            self.log("X/Y fahren: nicht verbunden")
+            return
+        step = float(self.xystep_var.get())
+        p = self.printer
+        self.pos_point = None                   # Düse verlässt den Rasterpunkt
+
+        def task():
+            p.cmd("G91")
+            p.cmd(f"G0 X{sx * step:.3f} Y{sy * step:.3f} F1500", timeout=60)
+            p.cmd("G90")
+            return p.position()
+
+        self._run(task, self._set_pos)
+
+    def _set_pos(self, pos):
+        """v1.2.5: Positionsanzeige X/Y/Z nachführen."""
+        if pos:
+            self.xy_now = (pos[0], pos[1])
+            self.z_now = pos[2]
 
     def _read_pos(self):
-        self._run(lambda: self.printer.position(), lambda pos: setattr(self, "z_now", pos[2]))
+        self._run(lambda: self.printer.position(), self._set_pos)   # v1.2.5: auch X/Y
 
     def _accept(self):
         if self.sensor_test:                    # v1.2.1: Papierkontakt beim Sensortest
@@ -832,8 +883,7 @@ class LevelingApp:
                 return None
 
         def done(pos):
-            if pos:
-                self.z_now = pos[2]
+            self._set_pos(pos)                  # v1.2.5: auch X/Y
 
         self._run(task, done)
 
@@ -1768,6 +1818,8 @@ class LevelingApp:
                      f"{len(self.mesh)}/{self.n * self.n} gemessen")
         if self.z_now is not None:
             self.z_lbl.config(text=f"Z = {self.z_now:7.3f}")
+        if self.xy_now is not None:             # v1.2.5
+            self.xy_lbl.config(text=f"X = {self.xy_now[0]:7.2f}   Y = {self.xy_now[1]:7.2f}")
         mesh, _, _ = self._display_source()     # v1.0.2: Statistik zur angezeigten Quelle
         if mesh:
             zs = list(mesh.values())
@@ -1794,16 +1846,25 @@ def main():
 def _fit_window(root):
     """v1.2.3: Fenster in den Arbeitsbereich einpassen (nicht unter die Taskleiste)."""
     root.minsize(820, 560)
-    if sys.platform == "win32":
-        try:
-            root.state("zoomed")            # maximiert, Windows lässt die Taskleiste frei
-            return
-        except tk.TclError:
-            pass
     root.update_idletasks()
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    w, h = min(sw - 40, 1400), min(sh - 100, 950)
-    root.geometry(f"{w}x{h}+20+20")
+    x0, y0, x1, y1 = 0, 0, sw, sh
+    if sys.platform == "win32":
+        # v1.2.4: Arbeitsbereich (ohne fest angezeigte Taskleiste) abfragen und unten
+        # zusätzlich Platz lassen – eine automatisch ausgeblendete Taskleiste würde sich
+        # sonst bei maximiertem Fenster über den unteren Rand legen
+        try:
+            import ctypes
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+                x0, y0, x1, y1 = rect.left, rect.top, rect.right, rect.bottom
+        except Exception:
+            pass
+    # Fensterrahmen + Titelleiste (~40 px) und ein Rand von ~60 px unten freihalten
+    w = max(820, min(x1 - x0 - 20, 1600))
+    h = max(560, min(y1 - y0 - 110, 1000))
+    root.geometry(f"{w}x{h}+{x0 + 10}+{y0 + 10}")
 
 
 if __name__ == "__main__":
