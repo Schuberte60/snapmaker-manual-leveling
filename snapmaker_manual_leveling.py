@@ -2,9 +2,11 @@
 """
 Snapmaker 2.0 – Manuelle Bettkalibrierung vom PC aus
 =====================================================
-Version: 1.2.1
+Version: 1.2.2
 
 Änderungen:
+  1.2.2  G-Code-Konsole unter dem Log: beliebige Befehle senden, Antwort im Log,
+         Verlauf mit Pfeil hoch/runter; mehrere Befehle mit „|“ trennen
   1.2.1  Sensortest: Zustand des Z-Sensors (M119) laufend anzeigen, Düse per
          Pfeiltasten absenken; Enter bei Papierkontakt misst den Schaltabstand
          des Sensors über dem Düsenkontakt
@@ -87,7 +89,7 @@ except ImportError:  # pyserial fehlt -> klare Meldung statt Traceback
     print("pyserial fehlt. Installation:  pip install pyserial")
     sys.exit(1)
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 BAUDRATE = 115200                   # Marlin/Configuration.h: #define BAUDRATE 115200
 GRID_MIN, GRID_MAX = 2, 11          # GRID_MAX_NUM 11 in Configuration.h
 OUTPUT_DIR = Path(__file__).resolve().parent   # Backups/CSV neben dem Skript
@@ -448,6 +450,26 @@ class LevelingApp:
         sb.pack(side="right", fill="y")
         self.log_txt["yscrollcommand"] = sb.set
 
+        # v1.2.2: G-Code-Konsole
+        conf = ttk.Frame(self.root, padding=(6, 0, 6, 6))
+        conf.pack(fill="x")
+        ttk.Label(conf, text="Konsole:").pack(side="left")
+        self.console_var = tk.StringVar()
+        self.console_entry = ttk.Entry(conf, textvariable=self.console_var, font=("Consolas", 10))
+        self.console_entry.pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(conf, text="Senden", command=self._console_send).pack(side="left")
+        ttk.Label(conf, text="mehrere mit |", foreground="#666").pack(side="left", padx=(6, 0))
+        self.console_hist = []
+        self.console_pos = 0
+        # Enter/Pfeiltasten im Feld nicht ans Hauptfenster (Punkt übernehmen / Düse bewegen)
+        self.console_entry.bind("<Return>", lambda e: (self._console_send(), "break")[1])
+        self.console_entry.bind("<KP_Enter>", lambda e: (self._console_send(), "break")[1])
+        self.console_entry.bind("<Up>", lambda e: (self._console_hist(-1), "break")[1])
+        self.console_entry.bind("<Down>", lambda e: (self._console_hist(+1), "break")[1])
+        self.console_entry.bind("<Prior>", lambda e: "break")
+        self.console_entry.bind("<Next>", lambda e: "break")
+        self.console_entry.bind("<Escape>", lambda e: (self.root.focus_set(), "break")[1])
+
         self.root.bind("<Up>", lambda e: self._jog(+1))
         self.root.bind("<Down>", lambda e: self._jog(-1))
         self.root.bind("<Prior>", lambda e: self._jog_abs(+1.0))
@@ -729,6 +751,52 @@ class LevelingApp:
         cell = self._cell_at(ev.x, ev.y)
         if cell:
             self._goto(cell)
+
+    # ---------------------------------------------------- Konsole (v1.2.2)
+    def _console_send(self):
+        """Befehl(e) aus der Konsole senden; Antworten erscheinen im Log."""
+        text = self.console_var.get().strip()
+        if not text:
+            return
+        if self.busy:
+            self.log("Konsole: Drucker arbeitet noch – Befehl nicht gesendet")
+            return
+        if not (self.printer and self.printer.connected):
+            messagebox.showwarning("Nicht verbunden", "Bitte zuerst verbinden.")
+            return
+        cmds = [c.strip() for c in text.split("|") if c.strip()]
+        if not self.console_hist or self.console_hist[-1] != text:
+            self.console_hist.append(text)
+        self.console_pos = len(self.console_hist)
+        self.console_var.set("")
+        p = self.printer
+
+        def task():
+            for c in cmds:
+                # lange Befehle (Referenzfahrt, AutoCal, Heizen) großzügig abwarten
+                up = c.upper()
+                t = (900 if up.startswith(("M109", "M190")) else
+                     2400 if up.startswith("G1029 A") else
+                     240 if up.startswith(("G28", "M400")) else 30)
+                p.cmd(c, timeout=t)
+            # Position nachführen, falls sich etwas bewegt hat
+            try:
+                return p.position()
+            except PrinterError:
+                return None
+
+        def done(pos):
+            if pos:
+                self.z_now = pos[2]
+
+        self._run(task, done)
+
+    def _console_hist(self, step):
+        if not self.console_hist:
+            return
+        self.console_pos = max(0, min(len(self.console_hist), self.console_pos + step))
+        self.console_var.set(self.console_hist[self.console_pos] if self.console_pos < len(self.console_hist) else "")
+        self.console_entry.icursor("end")
 
     # -------------------------------------------------- Sensortest (v1.2.1)
     def _sensor_toggle(self):

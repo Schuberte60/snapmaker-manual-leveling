@@ -3,13 +3,14 @@
 
 PC-Oberfläche für die **manuelle Bettkalibrierung des Snapmaker 2.0** (getestet am A250 mit Ein-Düsen-3D-Druckmodul) über USB – mit Tastatur und Maus statt Touchscreen.
 
-Aktuelle Version: **1.2.1**
+Aktuelle Version: **1.2.2**
 
 ## Funktionen
 
 - **Messung mit Unterlegkarte:** Das Tool fährt jeden Rasterpunkt an (2×2 bis 11×11), du senkst per Pfeiltasten in 0,01–1-mm-Schritten ab, bis die Karte leicht schleift, und übernimmst mit Enter.
 - **AutoCal mit Sensor:** Der Sensor tastet alle Rasterpunkte ab (`G1029 A`, 2×2 bis 11×11). Danach steht die Düse über der Mitte; du senkst sie mit der Karte ab und bestätigst mit Enter. Die Düsenhöhe wird wie in der Firmware (`G1029 S`) auf alle Punkte verrechnet, aber **nicht automatisch gespeichert**. Verwerfen stellt das vorherige Mesh wieder her.
 - **Sensortest:** zeigt laufend, ob der Z-Sensor schaltet (`M119`), grün = ausgelöst, rot = offen. Düse mit der Karte absenken; Enter bei Papierkontakt misst, wie hoch über dem Düsenkontakt der Sensor schaltet (Richtwert ca. 1 mm). Schaltet er gar nicht, warnt das Tool – dann würde jede AutoCal in die Platte fahren.
+- **Konsole:** beliebige G-Codes senden (Antwort im Log), Verlauf mit Pfeil hoch/runter, mehrere Befehle mit `|` trennen, z. B. `G28 | G90 | G0 Z30 F600`.
 - **Gitter-Editor:** Das Drucker-Mesh (`M420 V`) oder eine gespeicherte Messung (CSV) anzeigen und einzelne Punkte **absolut oder relativ korrigieren** oder **mit der Karte nachmessen**.
 - **Ganzes Gitter verschieben:** alle Punkte um einen Offset anheben oder absenken (z. B. `+0.05`), etwa um den ersten Layer insgesamt dünner oder dicker zu machen. Der Offset bezieht sich immer auf das angezeigte Originalgitter (nicht kumulativ, `0` nimmt ihn zurück); Einzelkorrekturen bleiben erhalten.
 - **Farbige Rasteranzeige** mit min/max/Spanne und Status Leveling ON/OFF; der Punkt, über dem die Düse gerade steht, ist **violett** markiert („▼ Düse“).
