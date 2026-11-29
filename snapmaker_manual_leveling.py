@@ -2,9 +2,12 @@
 """
 Snapmaker 2.0 – Manuelle Bettkalibrierung vom PC aus
 =====================================================
-Version: 1.2.2
+Version: 1.2.3
 
 Änderungen:
+  1.2.3  Fensterlayout: Fenster füllt den Arbeitsbereich (unter Windows maximiert,
+         nicht unter der Taskleiste), Aktions-Tasten in zweiter Zeile, rechte
+         Spalte scrollbar (Mausrad), Log und Konsole bleiben immer sichtbar
   1.2.2  G-Code-Konsole unter dem Log: beliebige Befehle senden, Antwort im Log,
          Verlauf mit Pfeil hoch/runter; mehrere Befehle mit „|“ trennen
   1.2.1  Sensortest: Zustand des Z-Sensors (M119) laufend anzeigen, Düse per
@@ -89,7 +92,7 @@ except ImportError:  # pyserial fehlt -> klare Meldung statt Traceback
     print("pyserial fehlt. Installation:  pip install pyserial")
     sys.exit(1)
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 BAUDRATE = 115200                   # Marlin/Configuration.h: #define BAUDRATE 115200
 GRID_MIN, GRID_MAX = 2, 11          # GRID_MAX_NUM 11 in Configuration.h
 OUTPUT_DIR = Path(__file__).resolve().parent   # Backups/CSV neben dem Skript
@@ -347,18 +350,28 @@ class LevelingApp:
         ttk.Spinbox(top, from_=0, to=100, increment=5, textvariable=self.bed_var, width=5).grid(row=0, column=11)
 
         self.start_btn = ttk.Button(top, text="Start: G28 + Raster", command=self._start)
-        self.start_btn.grid(row=0, column=12, padx=8)
+        # v1.2.3: Aktions-Tasten in eigener Zeile, damit das Fenster schmal bleiben kann
+        actions = ttk.Frame(top)
+        actions.grid(row=1, column=0, columnspan=12, sticky="w", pady=(6, 0))
+        # v1.2.3: zweite Tastenzeile für Mesh-/Editor-Aktionen (vorher rechte Spalte)
+        actions2 = ttk.Frame(top)
+        actions2.grid(row=2, column=0, columnspan=12, sticky="w", pady=(4, 0))
+        self._actions, self._actions2 = actions, actions2
+        self.start_btn.grid(in_=actions, row=0, column=0, padx=(0, 8))
         # v1.2.0: Sensor-Kalibrierung über alle Rasterpunkte
         self.autocal_btn = ttk.Button(top, text="AutoCal (Sensor)", command=self._autocal_start)
-        self.autocal_btn.grid(row=0, column=13, padx=(0, 8))
+        self.autocal_btn.grid(in_=actions, row=0, column=1, padx=(0, 8))
         # v1.2.1: Sensortest
         self.sensor_btn = ttk.Button(top, text="Sensortest", command=self._sensor_toggle)
-        self.sensor_btn.grid(row=0, column=14, padx=(0, 8))
+        self.sensor_btn.grid(in_=actions, row=0, column=2, padx=(0, 8))
+        for b in (self.start_btn, self.autocal_btn, self.sensor_btn):
+            b.lift(actions)                     # v1.2.3: vor dem (später erzeugten) Rahmen zeichnen
 
         mid = ttk.Frame(self.root, padding=6)
         mid.pack(fill="both", expand=True)
+        self._mid = mid                         # v1.2.3: Bezug für Log/Konsole (pack before=)
 
-        self.canvas = tk.Canvas(mid, width=460, height=460, bg="#1e1e1e", highlightthickness=0)
+        self.canvas = tk.Canvas(mid, width=420, height=380, bg="#1e1e1e", highlightthickness=0)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.bind("<Button-1>", self._on_canvas_click)
         # v1.1.3: Rechtsklick -> Zielwert-Eingabe (Button-2 für macOS-Trackpads)
@@ -367,12 +380,40 @@ class LevelingApp:
             self.canvas.bind("<Button-2>", self._on_canvas_right_click)
         self.canvas.bind("<Configure>", lambda e: self._draw_grid())
 
-        side = ttk.Frame(mid, padding=(10, 0))
-        side.pack(side="left", fill="y")
+        # v1.2.3: rechte Spalte scrollbar, damit sie auch auf kleinen Bildschirmen bedienbar bleibt
+        side_outer = ttk.Frame(mid)
+        side_outer.pack(side="left", fill="y")
+        bg = ttk.Style().lookup("TFrame", "background") or self.root.cget("bg")
+        side_canvas = tk.Canvas(side_outer, highlightthickness=0, bg=bg, width=330)
+        side_sb = ttk.Scrollbar(side_outer, orient="vertical", command=side_canvas.yview)
+        side_canvas.configure(yscrollcommand=side_sb.set)
+        side_sb.pack(side="right", fill="y")
+        side_canvas.pack(side="left", fill="y", expand=True)
+        side = ttk.Frame(side_canvas, padding=(10, 0))
+        side_canvas.create_window((0, 0), window=side, anchor="nw")
+        side.bind("<Configure>", lambda e: side_canvas.configure(
+            scrollregion=side_canvas.bbox("all"), width=side.winfo_reqwidth()))
+
+        def _wheel(ev):
+            delta = ev.delta if ev.delta else (120 if getattr(ev, "num", 0) == 4 else -120)
+            side_canvas.yview_scroll(int(-delta / 120) or (-1 if delta > 0 else 1), "units")
+
+        def _wheel_on(_):
+            side_canvas.bind_all("<MouseWheel>", _wheel)
+            side_canvas.bind_all("<Button-4>", _wheel)
+            side_canvas.bind_all("<Button-5>", _wheel)
+
+        def _wheel_off(_):
+            side_canvas.unbind_all("<MouseWheel>")
+            side_canvas.unbind_all("<Button-4>")
+            side_canvas.unbind_all("<Button-5>")
+
+        side_outer.bind("<Enter>", _wheel_on)
+        side_outer.bind("<Leave>", _wheel_off)
 
         self.point_lbl = ttk.Label(side, text="Punkt: –", font=("Segoe UI", 11))
         self.point_lbl.pack(anchor="w")
-        self.z_lbl = ttk.Label(side, text="Z = –", font=("Consolas", 26, "bold"))
+        self.z_lbl = ttk.Label(side, text="Z = –", font=("Consolas", 22, "bold"))
         self.z_lbl.pack(anchor="w", pady=(4, 10))
 
         ttk.Label(side, text="Schrittweite (Pfeiltasten):").pack(anchor="w")
@@ -422,19 +463,23 @@ class LevelingApp:
         ttk.Separator(side).pack(fill="x", pady=4)
         self.stats_lbl = ttk.Label(side, text="", justify="left")
         self.stats_lbl.pack(anchor="w", pady=4)
-        ttk.Button(side, text="Mesh schreiben (M421 + M420 S1)", command=self._write_mesh).pack(anchor="w", fill="x", pady=2)
-        # v1.0.3: früher gespeicherte Messung schreiben, ohne neu zu messen
-        ttk.Button(side, text="Messung aus CSV schreiben…", command=self._write_from_csv).pack(anchor="w", fill="x", pady=2)
+        # v1.2.3: Mesh-/Editor-Tasten in die Tastenzeilen oben verlegt (gleiche Funktionen),
+        # damit die rechte Spalte auch auf kleinen Bildschirmen ohne Scrollen passt
+        a1, a2 = self._actions, self._actions2
+        ttk.Separator(a1, orient="vertical").grid(row=0, column=3, sticky="ns", padx=6)
+        ttk.Button(a1, text="Mesh anzeigen (M420 V)", command=self._show_mesh).grid(row=0, column=4, padx=(0, 8))
+        ttk.Button(a1, text="Mesh schreiben (M421 + M420 S1)", command=self._write_mesh).grid(row=0, column=5, padx=(0, 8))
         # v1.0.4: nur ansehen, ohne Drucker
-        ttk.Button(side, text="CSV anzeigen…", command=self._view_csv).pack(anchor="w", fill="x", pady=2)
+        ttk.Button(a1, text="CSV anzeigen…", command=self._view_csv).grid(row=0, column=6, padx=(0, 8))
+        # v1.0.3: früher gespeicherte Messung schreiben, ohne neu zu messen
+        ttk.Button(a1, text="Messung aus CSV schreiben…", command=self._write_from_csv).grid(row=0, column=7, padx=(0, 8))
         # v1.0.5: Gitter-Editor
-        ttk.Separator(side).pack(fill="x", pady=6)
-        ttk.Button(side, text="Angezeigtes Gitter bearbeiten", command=self._edit_start).pack(anchor="w", fill="x", pady=2)
+        ttk.Button(a2, text="Angezeigtes Gitter bearbeiten", command=self._edit_start).grid(row=0, column=0, padx=(0, 8))
         # v1.1.0: ganze Ebene verschieben
-        ttk.Button(side, text="Ganzes Gitter verschieben…", command=self._edit_shift_all).pack(anchor="w", fill="x", pady=2)
-        ttk.Button(side, text="Bearbeitetes Gitter schreiben", command=self._edit_write).pack(anchor="w", fill="x", pady=2)
-        ttk.Button(side, text="Dauerhaft speichern (M500)", command=self._save_eeprom).pack(anchor="w", fill="x", pady=2)
-        ttk.Button(side, text="Mesh anzeigen (M420 V)", command=self._show_mesh).pack(anchor="w", fill="x", pady=2)
+        ttk.Button(a2, text="Ganzes Gitter verschieben…", command=self._edit_shift_all).grid(row=0, column=1, padx=(0, 8))
+        ttk.Button(a2, text="Bearbeitetes Gitter schreiben", command=self._edit_write).grid(row=0, column=2, padx=(0, 8))
+        ttk.Separator(a2, orient="vertical").grid(row=0, column=3, sticky="ns", padx=6)
+        ttk.Button(a2, text="Dauerhaft speichern (M500)", command=self._save_eeprom).grid(row=0, column=4, padx=(0, 8))
 
         ttk.Label(side, text=(
             "Karte unter die Düse, absenken bis sie\n"
@@ -443,8 +488,9 @@ class LevelingApp:
             foreground="#b05000").pack(anchor="w", pady=(14, 0))
 
         logf = ttk.Frame(self.root, padding=6)
-        logf.pack(fill="both")
-        self.log_txt = tk.Text(logf, height=9, font=("Consolas", 9), state="disabled")
+        # v1.2.3: vor dem Mittelteil packen -> behält seinen Platz, wenn das Fenster klein ist
+        logf.pack(side="bottom", fill="x", before=self._mid)
+        self.log_txt = tk.Text(logf, height=7, font=("Consolas", 9), state="disabled")
         self.log_txt.pack(side="left", fill="both", expand=True)
         sb = ttk.Scrollbar(logf, command=self.log_txt.yview)
         sb.pack(side="right", fill="y")
@@ -452,7 +498,7 @@ class LevelingApp:
 
         # v1.2.2: G-Code-Konsole
         conf = ttk.Frame(self.root, padding=(6, 0, 6, 6))
-        conf.pack(fill="x")
+        conf.pack(side="bottom", fill="x", before=logf)   # v1.2.3: Konsole ganz unten, immer sichtbar
         ttk.Label(conf, text="Konsole:").pack(side="left")
         self.console_var = tk.StringVar()
         self.console_entry = ttk.Entry(conf, textvariable=self.console_var, font=("Consolas", 10))
@@ -1741,7 +1787,23 @@ def main():
     except tk.TclError:
         pass
     LevelingApp(root)
+    _fit_window(root)                       # v1.2.3
     root.mainloop()
+
+
+def _fit_window(root):
+    """v1.2.3: Fenster in den Arbeitsbereich einpassen (nicht unter die Taskleiste)."""
+    root.minsize(820, 560)
+    if sys.platform == "win32":
+        try:
+            root.state("zoomed")            # maximiert, Windows lässt die Taskleiste frei
+            return
+        except tk.TclError:
+            pass
+    root.update_idletasks()
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    w, h = min(sw - 40, 1400), min(sh - 100, 950)
+    root.geometry(f"{w}x{h}+20+20")
 
 
 if __name__ == "__main__":
