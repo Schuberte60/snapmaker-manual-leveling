@@ -2,9 +2,12 @@
 """
 Snapmaker 2.0 – Manuelle Bettkalibrierung vom PC aus
 =====================================================
-Version: 1.1.3
+Version: 1.2.0
 
 Änderungen:
+  1.2.0  AutoCal mit Sensor: alle Rasterpunkte werden per G1029 A angetastet, danach
+         Düsenhöhe in der Mitte mit Karte einstellen; Verrechnung wie Firmware
+         (G1029 S), aber ohne automatisches Speichern – M500 bleibt eigener Schritt
   1.1.3  Rechtsklick auf ein Rasterquadrat: Eingabefeld im Statusbereich für einen
          neuen Zielwert (absolut oder relativ), Übernahme mit Enter / „Setzen“
   1.1.2  Aktuell angefahrener Rasterpunkt (Düse steht darüber) wird eigens violett
@@ -81,7 +84,7 @@ except ImportError:  # pyserial fehlt -> klare Meldung statt Traceback
     print("pyserial fehlt. Installation:  pip install pyserial")
     sys.exit(1)
 
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.2.0"
 BAUDRATE = 115200                   # Marlin/Configuration.h: #define BAUDRATE 115200
 GRID_MIN, GRID_MAX = 2, 11          # GRID_MAX_NUM 11 in Configuration.h
 OUTPUT_DIR = Path(__file__).resolve().parent   # Backups/CSV neben dem Skript
@@ -292,6 +295,8 @@ class LevelingApp:
         self.remeasure_homed = False        # G28 in dieser Verbindung schon erfolgt
         # v1.1.3: per Rechtsklick gewählter Punkt für die Zielwert-Eingabe
         self.target_cell = None
+        # v1.2.0: AutoCal – wartet nach dem Antasten auf die Düsenhöhe in der Mitte
+        self.autocal = None                 # dict(mesh, n, center, backup, backup_n) oder None
 
         self._build_ui()
         self._refresh_ports()
@@ -328,6 +333,9 @@ class LevelingApp:
 
         self.start_btn = ttk.Button(top, text="Start: G28 + Raster", command=self._start)
         self.start_btn.grid(row=0, column=12, padx=8)
+        # v1.2.0: Sensor-Kalibrierung über alle Rasterpunkte
+        self.autocal_btn = ttk.Button(top, text="AutoCal (Sensor)", command=self._autocal_start)
+        self.autocal_btn.grid(row=0, column=13, padx=(0, 8))
 
         mid = ttk.Frame(self.root, padding=6)
         mid.pack(fill="both", expand=True)
@@ -515,6 +523,9 @@ class LevelingApp:
 
     # ------------------------------------------------------------- Ablauf
     def _start(self):
+        if self.autocal is not None:            # v1.2.0
+            messagebox.showinfo("Start", "Erst AutoCal abschließen: Düsenhöhe einstellen, dann Enter.")
+            return
         n = int(self.grid_var.get())
         if not GRID_MIN <= n <= GRID_MAX:
             messagebox.showwarning("Raster", f"Rastergröße {GRID_MIN}…{GRID_MAX}")
@@ -622,7 +633,7 @@ class LevelingApp:
         self._jog_abs(sign * float(self.step_var.get()))
 
     def _jog_abs(self, dz):
-        if not self.leveling_started and self.remeasure is None:   # v1.0.7
+        if not self.leveling_started and self.remeasure is None and self.autocal is None:   # v1.0.7 / v1.2.0
             return
         p = self.printer
 
@@ -638,6 +649,9 @@ class LevelingApp:
         self._run(lambda: self.printer.position(), lambda pos: setattr(self, "z_now", pos[2]))
 
     def _accept(self):
+        if self.autocal is not None:            # v1.2.0: AutoCal-Düsenhöhe übernehmen
+            self._autocal_accept()
+            return
         if self.remeasure is not None:          # v1.0.7: Nachmessung abschließen
             self._remeasure_accept()
             return
@@ -662,6 +676,9 @@ class LevelingApp:
         if self.busy:
             self.log("Klick ignoriert – Drucker arbeitet noch")
             return
+        if self.autocal is not None:            # v1.2.0
+            self.log("Erst AutoCal abschließen: Düsenhöhe einstellen, dann Enter")
+            return
         # v1.0.8: Klick in Drucker-/CSV-Ansicht startet den Editor automatisch
         if self.view in ("printer", "csv") and not self._measuring():
             n = self.printer_n if self.view == "printer" else self.csv_n
@@ -683,11 +700,179 @@ class LevelingApp:
         if cell:
             self._goto(cell)
 
+    # ---------------------------------------------------- AutoCal (v1.2.0)
+    def _autocal_start(self):
+        """Sensor tastet alle Rasterpunkte an (Firmware G1029 A).
+
+        Ablauf wie die Touchscreen-AutoCal (Snapmaker2-Controller, G1029.cpp):
+          G1029 P<n>  Rastergröße setzen
+          G1029 A     G28, Sensor tastet alle Punkte an, Düse fährt über die Mitte
+          Benutzer senkt die Düse bis die Karte schleift, Enter
+          Verrechnung wie compensate_offset(): offset = z_mitte - z_düse,
+          alle Punkte -= offset. Anders als G1029 S wird NICHT automatisch
+          gespeichert; geschrieben wird per M421, M500 bleibt eigener Schritt.
+        """
+        if self.busy or not (self.printer and self.printer.connected):
+            if not self.busy:
+                messagebox.showwarning("Nicht verbunden", "Bitte zuerst verbinden.")
+            return
+        if self.remeasure is not None or self.autocal is not None:
+            messagebox.showinfo("AutoCal", "Erst den laufenden Vorgang mit Enter abschließen.")
+            return
+        n = int(self.grid_var.get())
+        if not GRID_MIN <= n <= GRID_MAX:
+            messagebox.showwarning("Raster", f"Rastergröße {GRID_MIN}…{GRID_MAX}")
+            return
+        if self._measuring():
+            if not messagebox.askyesno("AutoCal", "Laufende Handmessung verwerfen?"):
+                return
+            self._discard_session()
+        if not messagebox.askokcancel(
+                "AutoCal (Sensor)",
+                f"Der Sensor tastet jetzt alle {n}×{n} Punkte ab (G28 + G1029 A).\n\n"
+                "• Sensor sitzt ca. 1 mm über der Düsenspitze?\n"
+                "• Druckplatte aufgelegt, Düse sauber und kalt?\n"
+                "• Hand am Netzschalter – Düse darf die Platte nie berühren!\n\n"
+                "Das aktuelle Mesh wird vorher gesichert. Dauer je nach Raster einige Minuten."):
+            return
+        bed = int(self.bed_var.get())
+        p = self.printer
+        self.pos_point = None
+        self._draw_grid()
+
+        def task():
+            backup = self._backup_mesh()
+            ws = p.workspace_offset()
+            if bed > 0:
+                p.cmd(f"M190 S{bed}", timeout=900)
+            grid_lines = p.cmd(f"G1029 P{n}", timeout=15)
+            # G1029 A homt selbst und tastet alle Punkte an – kann lange dauern
+            lines = p.cmd("G1029 A", timeout=60 * (5 + n * n // 4))
+            if any("fail" in t.lower() or "cannot" in t.lower() for t in lines):
+                raise PrinterError("AutoCal fehlgeschlagen: " +
+                                   next(t for t in lines if "fail" in t.lower() or "cannot" in t.lower()))
+            pos = p.position()                  # Düse über der Mitte, Leveling aus
+            mesh, n_pr, _ = parse_m420v(p.cmd("M420 V", timeout=10))
+            if n_pr != n or len(mesh) != n * n:
+                raise PrinterError(f"Nach AutoCal {len(mesh)} Werte im Raster {n_pr}×{n_pr} – erwartet {n}×{n}.")
+            gx = gy = None
+            for t in grid_lines:
+                mx, my = RE_GRID_X.match(t), RE_GRID_Y.match(t)
+                if mx:
+                    gx = (float(mx.group(1)), float(mx.group(2)))
+                if my:
+                    gy = (float(my.group(1)), float(my.group(2)))
+            return ws, pos, mesh, gx, gy, backup
+
+        def done(res):
+            ws, pos, mesh, gx, gy, backup = res
+            self.ws_offset = ws
+            self.remeasure_homed = True         # G1029 A hat referenziert
+            if gx and gy:
+                self.xs = [gx[0] + ws[0] + i * gx[1] for i in range(n)]
+                self.ys = [gy[0] + ws[1] + j * gy[1] for j in range(n)]
+            c = (n // 2, n // 2)                # wie Firmware: GRID_MAX_POINTS / 2
+            self.autocal = {"mesh": mesh, "n": n, "center": c,
+                            "backup": backup or {}, "backup_n": int(round(len(backup or {}) ** 0.5))}
+            self.printer_mesh, self.printer_n, self.printer_leveling = mesh, n, False
+            self.view = "printer"
+            self.pos_point = c
+            self.z_now = pos[2]
+            self.point_lbl.config(
+                text=f"AUTOCAL: Düse über Mitte I{c[0]} J{c[1]} – Karte unterlegen,\n"
+                     "absenken bis sie leicht schleift, dann Enter")
+            zs = list(mesh.values())
+            self.log(f"AutoCal: {n}×{n} angetastet, Spanne {max(zs) - min(zs):.3f} mm "
+                     f"– jetzt Düsenhöhe in der Mitte einstellen")
+            self.root.focus_set()
+
+        self._run(task, done)
+
+    def _autocal_accept(self):
+        """Düsenhöhe übernehmen, Mesh verrechnen und schreiben (ohne M500) – oder verwerfen."""
+        if self.busy or self.z_now is None or self.autocal is None:
+            return
+        ac = self.autocal
+        mesh, n, c = ac["mesh"], ac["n"], ac["center"]
+        z_nozzle_raw = self.z_now - self.ws_offset[2]
+        offset = mesh[c] - z_nozzle_raw          # compensate_offset(): z_mitte - z_düse
+        new = {ij: round(z - offset, 3) for ij, z in mesh.items()}
+        zs = list(new.values())
+        choice = messagebox.askyesnocancel(
+            "AutoCal abschließen",
+            f"Düse in der Mitte bei Z {self.z_now:.3f}\n"
+            f"Sensor → Düse: {offset:+.3f} mm auf alle Punkte\n"
+            f"Ergebnis: min {min(zs):.3f}  max {max(zs):.3f}  Spanne {max(zs) - min(zs):.3f} mm\n\n"
+            "Ja = Mesh schreiben (noch ohne M500)\n"
+            "Nein = AutoCal verwerfen, vorheriges Mesh wiederherstellen\n"
+            "Abbrechen = weiter Düsenhöhe einstellen")
+        if choice is None:
+            return
+        p = self.printer
+        backup, bn = ac["backup"], ac["backup_n"]
+        self.autocal = None
+        self.pos_point = None
+
+        def task_write():
+            for (i, j), z in sorted(new.items()):
+                p.cmd(f"M421 I{i} J{j} Z{z:.3f}")
+            p.cmd("G91")
+            p.cmd("G0 Z3 F300", timeout=60)
+            p.cmd("G90")
+            p.cmd("M420 S1")
+            # Ergebnis als CSV sichern (logische Z = roh + M206 Z)
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = OUTPUT_DIR / f"snapmaker_mesh_manual_{stamp}_autocal.csv"
+            wz = self.ws_offset[2]
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh, delimiter=";")
+                w.writerow(["I", "J", "X", "Y", "Z_logisch"])
+                for (i, j), z in sorted(new.items()):
+                    xs = f"{self.xs[i]:.2f}" if len(self.xs) == n else ""
+                    ys = f"{self.ys[j]:.2f}" if len(self.ys) == n else ""
+                    w.writerow([i, j, xs, ys, f"{z + wz:.3f}"])
+            self.log(f"AutoCal gesichert: {path}")
+            return p.cmd("M420 V", timeout=10)
+
+        def task_restore():
+            p.cmd("G91")
+            p.cmd("G0 Z3 F300", timeout=60)
+            p.cmd("G90")
+            if backup and bn * bn == len(backup):
+                p.cmd(f"G1029 P{bn}", timeout=15)
+                p.cmd("M420 S0")
+                for (i, j), z in sorted(backup.items()):
+                    p.cmd(f"M421 I{i} J{j} Z{z:.3f}")
+                p.cmd("M420 S1")
+                self.log("AutoCal verworfen – vorheriges Mesh wiederhergestellt")
+            else:
+                self.log("AutoCal verworfen – kein Backup lesbar: Drucker aus/ein lädt das gespeicherte Mesh")
+            return p.cmd("M420 V", timeout=10)
+
+        def done_write(lines):
+            self._take_printer_mesh(lines)
+            self.point_lbl.config(text="AutoCal geschrieben – prüfen, ggf. Punkte korrigieren, dann M500")
+            messagebox.showinfo("AutoCal", "Mesh ist aktiv (noch nicht dauerhaft).\n"
+                                           "Prüfen, dann „Dauerhaft speichern (M500)“.")
+
+        def done_restore(lines):
+            self._take_printer_mesh(lines)
+            self.point_lbl.config(text="AutoCal verworfen")
+
+        if choice:
+            self.log(f"AutoCal: Düsenhöhe Z {self.z_now:.3f}, Verrechnung {offset:+.3f} mm")
+            self._run(task_write, done_write)
+        else:
+            self._run(task_restore, done_restore)
+
     # ------------------------------------------------- Zielwert-Eingabe (v1.1.3)
     def _on_canvas_right_click(self, ev):
         """Rechtsklick auf ein Quadrat: Punkt für die Zielwert-Eingabe wählen."""
         if self.busy:
             self.log("Rechtsklick ignoriert – Drucker arbeitet noch")
+            return
+        if self.autocal is not None:            # v1.2.0
+            self.log("Erst AutoCal abschließen: Düsenhöhe einstellen, dann Enter")
             return
         if self._measuring():
             self.log("Zielwert-Eingabe erst nach der Messung (Editor)")
@@ -759,6 +944,9 @@ class LevelingApp:
     # ------------------------------------------------------ Gitter-Editor (v1.0.5)
     def _edit_start(self):
         """Angezeigtes Gitter (Drucker-Mesh oder CSV) als Arbeitskopie übernehmen."""
+        if self.autocal is not None:            # v1.2.0
+            messagebox.showinfo("Editor", "Erst AutoCal abschließen: Düsenhöhe einstellen, dann Enter.")
+            return
         if self._measuring():
             # v1.0.8: unvollständige Messung verwerfen statt blockieren
             if not messagebox.askyesno(
@@ -1159,6 +1347,7 @@ class LevelingApp:
             fh.write("; Wiederherstellen (Rastergröße muss gleich sein; danach M420 S1, M500):\n")
             fh.write("\n".join(restore) + "\n")
         self.log(f"Backup: {path}")
+        return mesh                             # v1.2.0: für Wiederherstellung bei AutoCal-Abbruch
 
     def _save_csv(self):
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
