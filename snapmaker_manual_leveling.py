@@ -2,9 +2,12 @@
 """
 Snapmaker 2.0 – Manuelle Bettkalibrierung vom PC aus
 =====================================================
-Version: 1.2.0
+Version: 1.2.1
 
 Änderungen:
+  1.2.1  Sensortest: Zustand des Z-Sensors (M119) laufend anzeigen, Düse per
+         Pfeiltasten absenken; Enter bei Papierkontakt misst den Schaltabstand
+         des Sensors über dem Düsenkontakt
   1.2.0  AutoCal mit Sensor: alle Rasterpunkte werden per G1029 A angetastet, danach
          Düsenhöhe in der Mitte mit Karte einstellen; Verrechnung wie Firmware
          (G1029 S), aber ohne automatisches Speichern – M500 bleibt eigener Schritt
@@ -84,7 +87,7 @@ except ImportError:  # pyserial fehlt -> klare Meldung statt Traceback
     print("pyserial fehlt. Installation:  pip install pyserial")
     sys.exit(1)
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 BAUDRATE = 115200                   # Marlin/Configuration.h: #define BAUDRATE 115200
 GRID_MIN, GRID_MAX = 2, 11          # GRID_MAX_NUM 11 in Configuration.h
 OUTPUT_DIR = Path(__file__).resolve().parent   # Backups/CSV neben dem Skript
@@ -102,6 +105,8 @@ RE_WS_M2000 = re.compile(r"X:\s*(-?\d+\.?\d*),\s*Y:\s*(-?\d+\.?\d*),\s*Z:\s*(-?\
 # bilinear_grid_manual(): SERIAL_ECHOLNPAIR("X:", start, " - ", abstand) – nur ganze Zeile
 RE_GRID_X = re.compile(r"^(?:echo:)?\s*X:\s*(-?\d+\.?\d*)\s+-\s+(-?\d+\.?\d*)\s*$")
 RE_GRID_Y = re.compile(r"^(?:echo:)?\s*Y:\s*(-?\d+\.?\d*)\s+-\s+(-?\d+\.?\d*)\s*$")
+# v1.2.1: M119-Zeile des Z-Sensors, z. B. "z_probe_proximity_switch: TRIGGERED"
+RE_PROBE = re.compile(r"z_probe_proximity_switch:\s*(\w+)", re.IGNORECASE)
 # v1.0.1: Temperatur-Statuszeile während Heizwartezeit, z. B. "T:209.90 /210.00 B:49.98 /95.00 …"
 RE_TEMP = re.compile(r"^(?:ok\s+)?T:\s*-?\d+\.?\d*\s*/")
 
@@ -177,12 +182,16 @@ class Printer:
     def connected(self):
         return self.ser is not None and self.ser.is_open
 
-    def cmd(self, line, timeout=15.0):
-        """Befehl senden, alle Antwortzeilen bis 'ok' sammeln."""
+    def cmd(self, line, timeout=15.0, quiet=False):
+        """Befehl senden, alle Antwortzeilen bis 'ok' sammeln.
+
+        v1.2.1: quiet=True schreibt Befehl und Antwort nicht ins Log (Dauerabfragen).
+        """
         if not self.connected:
             raise PrinterError("Nicht verbunden")
+        log = (lambda t: None) if quiet else self.log
         with self.lock:
-            self.log(f"> {line}")
+            log(f"> {line}")
             try:
                 self.ser.write((line.strip() + "\n").encode("ascii"))
             except (serial.SerialException, OSError) as exc:
@@ -204,7 +213,7 @@ class Printer:
                 text = raw.decode("utf-8", errors="replace").strip()
                 if not text:
                     continue
-                self.log(f"  {text}")
+                log(f"  {text}")
                 if text.startswith("ok"):
                     return lines
                 if "busy" in text.lower():          # "echo:busy: processing" -> weiter warten
@@ -297,6 +306,10 @@ class LevelingApp:
         self.target_cell = None
         # v1.2.0: AutoCal – wartet nach dem Antasten auf die Düsenhöhe in der Mitte
         self.autocal = None                 # dict(mesh, n, center, backup, backup_n) oder None
+        # v1.2.1: Sensortest
+        self.sensor_test = False
+        self.sensor_state = None            # True = ausgelöst, False = offen, None = unbekannt
+        self.sensor_trigger_z = None        # Z beim ersten Auslösen während des Absenkens
 
         self._build_ui()
         self._refresh_ports()
@@ -336,6 +349,9 @@ class LevelingApp:
         # v1.2.0: Sensor-Kalibrierung über alle Rasterpunkte
         self.autocal_btn = ttk.Button(top, text="AutoCal (Sensor)", command=self._autocal_start)
         self.autocal_btn.grid(row=0, column=13, padx=(0, 8))
+        # v1.2.1: Sensortest
+        self.sensor_btn = ttk.Button(top, text="Sensortest", command=self._sensor_toggle)
+        self.sensor_btn.grid(row=0, column=14, padx=(0, 8))
 
         mid = ttk.Frame(self.root, padding=6)
         mid.pack(fill="both", expand=True)
@@ -373,6 +389,10 @@ class LevelingApp:
 
         self.accept_btn = ttk.Button(side, text="✔ Übernehmen + weiter  [Enter]", command=self._accept)
         self.accept_btn.pack(anchor="w", fill="x", pady=(6, 14))
+
+        # v1.2.1: Anzeige Sensortest (tk.Label wegen Hintergrundfarbe)
+        self.sensor_lbl = tk.Label(side, text="", font=("Segoe UI", 12, "bold"), anchor="w", justify="left")
+        self.sensor_lbl.pack(anchor="w", fill="x", pady=(0, 8))
 
         # v1.1.3: Zielwert-Eingabe für den per Rechtsklick gewählten Punkt
         self.target_frame = ttk.LabelFrame(side, text="Zielwert (Rechtsklick auf Quadrat)", padding=6)
@@ -523,6 +543,9 @@ class LevelingApp:
 
     # ------------------------------------------------------------- Ablauf
     def _start(self):
+        if self.sensor_test:                    # v1.2.1
+            messagebox.showinfo("Start", "Erst den Sensortest beenden.")
+            return
         if self.autocal is not None:            # v1.2.0
             messagebox.showinfo("Start", "Erst AutoCal abschließen: Düsenhöhe einstellen, dann Enter.")
             return
@@ -633,7 +656,8 @@ class LevelingApp:
         self._jog_abs(sign * float(self.step_var.get()))
 
     def _jog_abs(self, dz):
-        if not self.leveling_started and self.remeasure is None and self.autocal is None:   # v1.0.7 / v1.2.0
+        if (not self.leveling_started and self.remeasure is None and self.autocal is None
+                and not self.sensor_test):      # v1.0.7 / v1.2.0 / v1.2.1
             return
         p = self.printer
 
@@ -649,6 +673,9 @@ class LevelingApp:
         self._run(lambda: self.printer.position(), lambda pos: setattr(self, "z_now", pos[2]))
 
     def _accept(self):
+        if self.sensor_test:                    # v1.2.1: Papierkontakt beim Sensortest
+            self._sensor_contact()
+            return
         if self.autocal is not None:            # v1.2.0: AutoCal-Düsenhöhe übernehmen
             self._autocal_accept()
             return
@@ -679,6 +706,9 @@ class LevelingApp:
         if self.autocal is not None:            # v1.2.0
             self.log("Erst AutoCal abschließen: Düsenhöhe einstellen, dann Enter")
             return
+        if self.sensor_test:                    # v1.2.1
+            self.log("Sensortest läuft – erst beenden")
+            return
         # v1.0.8: Klick in Drucker-/CSV-Ansicht startet den Editor automatisch
         if self.view in ("printer", "csv") and not self._measuring():
             n = self.printer_n if self.view == "printer" else self.csv_n
@@ -700,6 +730,166 @@ class LevelingApp:
         if cell:
             self._goto(cell)
 
+    # -------------------------------------------------- Sensortest (v1.2.1)
+    def _sensor_toggle(self):
+        """Sensortest starten/beenden.
+
+        Start: G28, Düse über Bettmitte auf Z 50 (sicher über der Platte), dann
+        alle 0,7 s M119. Mit Bild runter / Pfeil runter absenken; der Sensor muss
+        AUSLÖSEN, bevor die Düse die Karte berührt. Enter bei Papierkontakt
+        misst den Abstand Schaltpunkt – Düsenkontakt.
+        """
+        if self.sensor_test:
+            self.sensor_test = False
+            self.sensor_btn.config(text="Sensortest")
+            self.sensor_lbl.config(text="", bg=self.root.cget("bg"))
+            self.log("Sensortest beendet")
+            self._jog_abs_force(5.0)
+            return
+        if self.busy or not (self.printer and self.printer.connected):
+            if not self.busy:
+                messagebox.showwarning("Nicht verbunden", "Bitte zuerst verbinden.")
+            return
+        if self._measuring() or self.remeasure is not None or self.autocal is not None:
+            messagebox.showinfo("Sensortest", "Erst den laufenden Vorgang abschließen.")
+            return
+        if not messagebox.askokcancel(
+                "Sensortest",
+                "Referenzfahrt (G28), danach fährt die Düse über die Bettmitte auf Z 50.\n\n"
+                "Dann mit Bild runter (1 mm) bzw. Pfeil runter absenken, Karte unter der Düse.\n"
+                "Die Anzeige rechts muss auf AUSGELÖST springen, BEVOR die Karte klemmt.\n"
+                "Bei Papierkontakt Enter drücken – das Tool misst den Schaltabstand.\n\n"
+                "Ohne Metall unter dem Sensor (z. B. Schraubenschlüssel) kann vorher\n"
+                "auch in der Luft getestet werden."):
+            return
+        p = self.printer
+        self.pos_point = None
+
+        def task():
+            p.cmd("G28", timeout=240)
+            p.cmd("G90")
+            p.cmd("G0 Z50 F600", timeout=60)
+            p.cmd("G0 X115 Y125 F3000", timeout=60)
+            return p.position()
+
+        def done(pos):
+            self.z_now = pos[2]
+            self.sensor_test = True
+            self.sensor_trigger_z = None
+            self.sensor_state = None
+            self.sensor_btn.config(text="Sensortest beenden")
+            self.point_lbl.config(text="SENSORTEST – absenken, Enter bei Papierkontakt")
+            self.log("Sensortest läuft – Bild runter = 1 mm, Pfeil runter = Schrittweite")
+            self.root.focus_set()
+            self.root.after(300, self._sensor_poll)
+
+        self._run(task, done)
+
+    def _sensor_poll(self):
+        """M119 abfragen, solange der Sensortest läuft (nicht während Fahrten)."""
+        if not self.sensor_test:
+            return
+        if self.busy or not (self.printer and self.printer.connected):
+            self.root.after(300, self._sensor_poll)
+            return
+        p = self.printer
+
+        def task():
+            for t in p.cmd("M119", timeout=5, quiet=True):
+                m = RE_PROBE.search(t)
+                if m:
+                    return m.group(1).upper() == "TRIGGERED"
+            return None
+
+        def done(state):
+            self._sensor_show(state)
+            if self.sensor_test:
+                self.root.after(700, self._sensor_poll)
+
+        self._run_quiet(task, done)
+
+    def _sensor_show(self, state):
+        self.sensor_state = state
+        z = self.z_now
+        if state and self.sensor_trigger_z is None and z is not None:
+            self.sensor_trigger_z = z           # erster Schaltpunkt beim Absenken
+            self.log(f"Sensor AUSGELÖST bei Z {z:.2f}")
+        if state is False and self.sensor_trigger_z is not None and z is not None \
+                and z > self.sensor_trigger_z + 0.3:
+            self.sensor_trigger_z = None        # wieder angehoben -> neu messen
+        if state is None:
+            self.sensor_lbl.config(text="Sensor: ? (keine M119-Antwort)", bg="#777777", fg="white")
+        elif state:
+            at = f" (seit Z {self.sensor_trigger_z:.2f})" if self.sensor_trigger_z is not None else ""
+            self.sensor_lbl.config(text=f"Sensor: AUSGELÖST{at}", bg="#1f9d3a", fg="white")
+        else:
+            self.sensor_lbl.config(text="Sensor: offen", bg="#c62828", fg="white")
+
+    def _sensor_contact(self):
+        """Enter bei Papierkontakt: Schaltabstand auswerten."""
+        if self.busy or self.z_now is None:
+            return
+        zc = self.z_now
+        if self.sensor_trigger_z is None:
+            self.log(f"Sensortest: Düsenkontakt bei Z {zc:.2f}, Sensor hat NICHT ausgelöst")
+            messagebox.showerror(
+                "Sensortest",
+                f"Düse berührt die Karte bei Z {zc:.2f}, der Sensor hat aber NICHT ausgelöst.\n\n"
+                "→ AutoCal würde in die Platte fahren.\n"
+                "Mögliche Ursachen: Sensor sitzt zu hoch, Sensor/Kabel defekt,\n"
+                "Platte ohne Stahlblech (Glas, Fremdplatte, Unterlage).\n"
+                "Test in der Luft mit Schraubenschlüssel unter dem Sensor grenzt das ein.")
+        else:
+            d = self.sensor_trigger_z - zc
+            verdict = ("in Ordnung" if 0.5 <= d <= 2.0 else
+                       "zu knapp – Sensor etwas tiefer setzen" if d < 0.5 else
+                       "sehr groß – Sensor sitzt evtl. zu tief")
+            self.log(f"Sensortest: Schaltpunkt Z {self.sensor_trigger_z:.2f}, Kontakt Z {zc:.2f}, "
+                     f"Abstand {d:.2f} mm ({verdict})")
+            messagebox.showinfo(
+                "Sensortest",
+                f"Sensor schaltet {d:.2f} mm über dem Düsenkontakt – {verdict}.\n"
+                "(Richtwert ca. 1 mm)")
+        self._jog_abs_force(3.0)
+
+    def _jog_abs_force(self, dz):
+        """Z relativ fahren, unabhängig vom Modus (Sensortest-Ende/-Kontakt)."""
+        if not (self.printer and self.printer.connected):
+            return
+        p = self.printer
+
+        def task():
+            p.cmd("G91")
+            p.cmd(f"G0 Z{dz:.3f} F300", timeout=60)
+            p.cmd("G90")
+            return p.position()
+
+        self._run(task, lambda pos: setattr(self, "z_now", pos[2]))
+
+    def _run_quiet(self, func, done):
+        """Wie _run, aber ohne Fehlerdialog und Sanduhr (für die M119-Abfrage)."""
+        if self.busy or not (self.printer and self.printer.connected):
+            return
+        self.busy = True
+
+        def worker():
+            try:
+                result = func()
+            except Exception as exc:
+                result = None
+                self.log(f"Sensorabfrage: {exc}")
+            self.root.after(0, lambda: self._finish_quiet(result, done))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_quiet(self, result, done):
+        self.busy = False
+        if not (self.printer and self.printer.connected):
+            self.conn_btn.config(text="Verbinden")
+            self.sensor_test = False
+            self.sensor_btn.config(text="Sensortest")
+        done(result)
+
     # ---------------------------------------------------- AutoCal (v1.2.0)
     def _autocal_start(self):
         """Sensor tastet alle Rasterpunkte an (Firmware G1029 A).
@@ -716,8 +906,8 @@ class LevelingApp:
             if not self.busy:
                 messagebox.showwarning("Nicht verbunden", "Bitte zuerst verbinden.")
             return
-        if self.remeasure is not None or self.autocal is not None:
-            messagebox.showinfo("AutoCal", "Erst den laufenden Vorgang mit Enter abschließen.")
+        if self.remeasure is not None or self.autocal is not None or self.sensor_test:   # v1.2.1
+            messagebox.showinfo("AutoCal", "Erst den laufenden Vorgang abschließen.")
             return
         n = int(self.grid_var.get())
         if not GRID_MIN <= n <= GRID_MAX:
@@ -873,6 +1063,9 @@ class LevelingApp:
             return
         if self.autocal is not None:            # v1.2.0
             self.log("Erst AutoCal abschließen: Düsenhöhe einstellen, dann Enter")
+            return
+        if self.sensor_test:                    # v1.2.1
+            self.log("Sensortest läuft – erst beenden")
             return
         if self._measuring():
             self.log("Zielwert-Eingabe erst nach der Messung (Editor)")
